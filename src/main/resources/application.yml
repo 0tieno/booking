@@ -1,0 +1,57 @@
+spring:
+  application:
+    name: booking
+
+  # ---- Datasource (override via env in deployment) ----
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/bookingos}
+    username: ${DB_USER:postgres}
+    password: ${DB_PASSWORD:postgres}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 16
+      minimum-idle: 2
+      connection-timeout: 5000
+
+  # ---- JPA / Hibernate ----
+  jpa:
+    hibernate:
+      ddl-auto: update                    # dev-only; switch to 'validate' + Flyway for prod
+    open-in-view: false                   # never let lazy loading leak into controllers
+    properties:
+      hibernate:
+        jdbc:
+          batch_size: 100
+          time_zone: UTC
+        order_inserts: true
+        order_updates: true
+        format_sql: false
+        generate_statistics: false
+
+  # ---- Java 22+ Virtual Threads for the Tomcat worker pool & @Async ----
+  threads:
+    virtual:
+      enabled: true
+
+server:
+  port: ${SERVER_PORT:8080}
+
+logging:
+  level:
+    com.kampuni.booking: INFO
+    org.hibernate.SQL: WARN
+
+# ---- BookingOS-specific seeder configuration ----
+# Defaults are dev-friendly. To match the README's 1M/5M targets:
+#   APP_SEEDER_USERS=1000000  APP_SEEDER_BOOKINGS=5000000  ./mvnw spring-boot:run
+app:
+  seeder:
+    enabled: ${APP_SEEDER_ENABLED:true}   # auto-run on boot if tables empty
+    users:            ${APP_SEEDER_USERS:10000}
+    venues:           ${APP_SEEDER_VENUES:100}
+    bookings:         ${APP_SEEDER_BOOKINGS:50000}
+    payments:         ${APP_SEEDER_PAYMENTS:30000}
+    waitlist-entries: ${APP_SEEDER_WAITLIST:2000}
+    batch-size:       ${APP_SEEDER_BATCH:1000}
+    parallelism:      ${APP_SEEDER_PARALLELISM:8}
+
