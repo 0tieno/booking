@@ -793,3 +793,16 @@ Discount stacking | O(2ⁿ) brute     | O(N×W) knapsack   | Pricing
 > *"First make it work. Then make it right. Then make it fast — and measure the difference."*
 
 **Let's build it. 🔨**
+
+
+# 1. Start postgres (any way you like)
+docker run -d --name bookingos-pg -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=bookingos -p 5432:5432 postgres:16
+
+# 2. Run the app — DDL auto-creates tables, seeder auto-runs
+.\mvnw.cmd spring-boot:run
+
+# 3. In another terminal, verify
+psql -h localhost -U postgres -d bookingos -c "SELECT 'users' t, COUNT(*) FROM users UNION ALL SELECT 'venues', COUNT(*) FROM venues UNION ALL SELECT 'bookings', COUNT(*) FROM bookings UNION ALL SELECT 'payments', COUNT(*) FROM payments UNION ALL SELECT 'waitlist_entries', COUNT(*) FROM waitlist_entries;"
+
+# 4. Manual re-trigger (will skip — already populated)
+curl -X POST http://localhost:8080/internal/seed
