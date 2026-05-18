@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <title>Passkey Test</title>
+  <style>
+    body { font-family: monospace; max-width: 700px; margin: 40px auto; padding: 0 20px; }
+    button { margin: 6px 4px; padding: 8px 16px; cursor: pointer; }
+    pre { background: #f4f4f4; padding: 12px; white-space: pre-wrap; word-break: break-all; border-radius: 4px; }
+    input { width: 100%; padding: 8px; box-sizing: border-box; margin: 4px 0 12px; }
+    .ok  { color: green; } .err { color: red; }
+  </style>
+</head>
+<body>
+<h2>🔑 Passkey Test Client</h2>
+<p><strong>API base:</strong> <code>http://localhost:8080</code></p>
+
+<h3>1. Register</h3>
+<label>Email <input id="reg-email" value="alice@example.com"/></label>
+<label>Display name <input id="reg-name" value="Alice"/></label>
+<label>Device label <input id="reg-device" value="Chrome virtual authenticator"/></label>
+<button onclick="registerBegin()">Register (begin)</button>
+<button onclick="registerFinish()" id="btn-reg-finish" disabled>Register (finish)</button>
+
+<h3>2. Authenticate</h3>
+<label>Email (optional — leave blank for discoverable flow) <input id="auth-email" value=""/></label>
+<button onclick="authBegin()">Authenticate (begin)</button>
+<button onclick="authFinish()" id="btn-auth-finish" disabled>Authenticate (finish)</button>
+
+<h3>JWT Token (copy to use protected endpoints)</h3>
+<pre id="token">—</pre>
+
+<h3>Log</h3>
+<pre id="log">—</pre>
+
+<script>
+const BASE = 'http://localhost:8080';
+let regSession = null, regCred = null;
+let authSession = null, authCred = null;
+
+/* ── helpers ──────────────────────────────────────────── */
+function log(msg, ok = true) {
+  const el = document.getElementById('log');
+  const ts = new Date().toLocaleTimeString();
+  el.innerHTML = `<span class="${ok ? 'ok' : 'err'}">[${ts}] ${msg}</span>\n` + el.innerHTML;
+}
+function b64urlToBuffer(b64) {
+  const pad = b64.replace(/-/g,'+').replace(/_/g,'/');
+  return Uint8Array.from(atob(pad.padEnd(pad.length + (4 - pad.length % 4) % 4,'=')), c => c.charCodeAt(0));
+}
+function bufferToB64url(buf) {
+  return btoa(String.fromCharCode(...new Uint8Array(buf)))
+    .replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
+}
+function credToJson(cred) {
+  return {
+    id: cred.id, rawId: bufferToB64url(cred.rawId), type: cred.type,
+    response: cred.response instanceof AuthenticatorAttestationResponse ? {
+      clientDataJSON:    bufferToB64url(cred.response.clientDataJSON),
+      attestationObject: bufferToB64url(cred.response.attestationObject),
+      transports: cred.response.getTransports ? cred.response.getTransports() : []
+    } : {
+      clientDataJSON:    bufferToB64url(cred.response.clientDataJSON),
+      authenticatorData: bufferToB64url(cred.response.authenticatorData),
+      signature:         bufferToB64url(cred.response.signature),
+      userHandle: cred.response.userHandle ? bufferToB64url(cred.response.userHandle) : null
+    }
+  };
+}
+
+/* ── registration ─────────────────────────────────────── */
+async function registerBegin() {
+  try {
+    const res = await fetch(`${BASE}/api/v1/auth/passkey/register/begin`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ email: document.getElementById('reg-email').value,
+                             displayName: document.getElementById('reg-name').value })
+    });
+    const data = await res.json();
+    regSession = data.sessionId;
+    log(`[register/begin] sessionId=${regSession.substring(0,8)}...`);
+
+    // Parse options and fix binary fields
+    const opts = JSON.parse(data.publicKey);
+    opts.challenge = b64urlToBuffer(opts.challenge);
+    opts.user.id   = b64urlToBuffer(opts.user.id);
+    if (opts.excludeCredentials) opts.excludeCredentials = opts.excludeCredentials
+        .map(c => ({ ...c, id: b64urlToBuffer(c.id) }));
+
+    log('Calling navigator.credentials.create() — browser prompt should appear...');
+    regCred = await navigator.credentials.create({ publicKey: opts });
+    log(`[create] credential id=${regCred.id.substring(0,12)}...`);
+    document.getElementById('btn-reg-finish').disabled = false;
+  } catch(e) { log(`ERROR: ${e}`, false); }
+}
+
+async function registerFinish() {
+  try {
+    const res = await fetch(`${BASE}/api/v1/auth/passkey/register/finish`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        sessionId: regSession,
+        credential: credToJson(regCred),
+        deviceLabel: document.getElementById('reg-device').value
+      })
+    });
+    const data = await res.json();
+    if (data.accessToken) {
+      document.getElementById('token').textContent = data.accessToken;
+      log(`[register/finish] ✅ JWT issued for ${data.email} (role=${data.role})`);
+    } else {
+      log(`[register/finish] ❌ ${JSON.stringify(data)}`, false);
+    }
+  } catch(e) { log(`ERROR: ${e}`, false); }
+}
+
+/* ── authentication ───────────────────────────────────── */
+async function authBegin() {
+  try {
+    const email = document.getElementById('auth-email').value.trim();
+    const res = await fetch(`${BASE}/api/v1/auth/passkey/authenticate/begin`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify( email ? { email } : {} )
+    });
+    const data = await res.json();
+    authSession = data.sessionId;
+    log(`[authenticate/begin] sessionId=${authSession.substring(0,8)}...`);
+
+    const opts = JSON.parse(data.publicKey);
+    opts.challenge = b64urlToBuffer(opts.challenge);
+    if (opts.allowCredentials) opts.allowCredentials = opts.allowCredentials
+        .map(c => ({ ...c, id: b64urlToBuffer(c.id) }));
+
+    log('Calling navigator.credentials.get() — browser prompt should appear...');
+    authCred = await navigator.credentials.get({ publicKey: opts });
+    log(`[get] credential id=${authCred.id.substring(0,12)}...`);
+    document.getElementById('btn-auth-finish').disabled = false;
+  } catch(e) { log(`ERROR: ${e}`, false); }
+}
+
+async function authFinish() {
+  try {
+    const res = await fetch(`${BASE}/api/v1/auth/passkey/authenticate/finish`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ sessionId: authSession, credential: credToJson(authCred) })
+    });
+    const data = await res.json();
+    if (data.accessToken) {
+      document.getElementById('token').textContent = data.accessToken;
+      log(`[authenticate/finish] ✅ JWT issued for ${data.email} (role=${data.role})`);
+    } else {
+      log(`[authenticate/finish] ❌ ${JSON.stringify(data)}`, false);
+    }
+  } catch(e) { log(`ERROR: ${e}`, false); }
+}
+</script>
+</body>
+</html>
+
