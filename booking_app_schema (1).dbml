@@ -1,0 +1,658 @@
+// ============================================================
+//  BOOKING APPLICATION — Full Database Schema (DBML)
+//  Target: dbdiagram.io Canvas
+//  Conventions: snake_case, UUID PKs, soft deletes, audit cols
+//  Auth: JWT + TOTP (admins) + Passkeys (users/organizers)
+// ============================================================
+
+
+// ─────────────────────────────────────────────
+//  1. IDENTITY & AUTHENTICATION
+// ─────────────────────────────────────────────
+
+Table users {
+  id                  uuid        [primary key, default: `gen_random_uuid()`]
+  email               varchar(320) [unique, not null]
+  phone_number        varchar(20)
+  password_hash       varchar(255)          // null when passkey-only
+  role                user_role   [not null, default: 'CUSTOMER']  // ADMIN | ORGANIZER | CUSTOMER
+  status              user_status [not null, default: 'ACTIVE']    // ACTIVE | SUSPENDED | DELETED
+  email_verified_at   timestamp
+  phone_verified_at   timestamp
+  last_login_at       timestamp
+  created_at          timestamp   [not null, default: `now()`]
+  updated_at          timestamp   [not null, default: `now()`]
+  deleted_at          timestamp   // soft delete
+}
+
+// Stores display / profile info separate from auth credentials
+Table user_profiles {
+  id              uuid        [primary key, default: `gen_random_uuid()`]
+  user_id         uuid        [unique, not null]
+  display_name    varchar(120)
+  avatar_url      text
+  bio             text
+  timezone        varchar(60) [default: 'Africa/Nairobi']
+  preferred_lang  varchar(10) [default: 'en']
+  created_at      timestamp   [not null, default: `now()`]
+  updated_at      timestamp   [not null, default: `now()`]
+}
+
+// ── MFA Method 1: TOTP (Admin + optional for all roles) ──────
+// Each row = one enrolled TOTP device.
+// TOTP flow: generate secret → show QR → user confirms OTP → mark verified.
+Table user_totp_secrets {
+  id              uuid        [primary key, default: `gen_random_uuid()`]
+  user_id         uuid        [not null]
+  secret_encrypted text       [not null]   // AES-256 encrypted TOTP secret
+  algorithm       varchar(10) [not null, default: 'SHA1']
+  digits          integer     [not null, default: 6]
+  period          integer     [not null, default: 30]
+  verified_at     timestamp                // null = not yet confirmed
+  revoked_at      timestamp
+  created_at      timestamp   [not null, default: `now()`]
+}
+
+// ── MFA Method 2: Passkeys / WebAuthn (Users & Organizers) ───
+// Each row = one registered passkey credential (e.g. FaceID, TouchID, YubiKey).
+Table user_passkeys {
+  id                      uuid        [primary key, default: `gen_random_uuid()`]
+  user_id                 uuid        [not null]
+  credential_id           bytea       [unique, not null]   // WebAuthn credential ID (base64url stored as bytes)
+  public_key_cose         bytea       [not null]           // COSE-encoded public key
+  aaguid                  uuid                             // authenticator AAGUID (device type)
+  sign_count              bigint      [not null, default: 0]
+  device_label            varchar(120)                     // user-friendly name e.g. "iPhone 16"
+  transports              text[]                           // ['internal','hybrid','usb'] etc.
+  backup_eligible         boolean     [not null, default: false]
+  backup_state            boolean     [not null, default: false]
+  last_used_at            timestamp
+  revoked_at              timestamp
+  created_at              timestamp   [not null, default: `now()`]
+}
+
+// ── MFA Method 3: Recovery / Backup Codes ────────────────────
+Table user_recovery_codes {
+  id          uuid      [primary key, default: `gen_random_uuid()`]
+  user_id     uuid      [not null]
+  code_hash   varchar(255) [not null]   // bcrypt hash of the 8-char code
+  used_at     timestamp
+  created_at  timestamp [not null, default: `now()`]
+}
+
+// ── JWT / Session tracking ────────────────────────────────────
+Table user_sessions {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  user_id         uuid      [not null]
+  refresh_token_hash varchar(255) [unique, not null]
+  ip_address      inet
+  user_agent      text
+  mfa_verified    boolean   [not null, default: false]
+  mfa_method      varchar(20)   // 'TOTP' | 'PASSKEY' | 'RECOVERY'
+  expires_at      timestamp [not null]
+  revoked_at      timestamp
+  created_at      timestamp [not null, default: `now()`]
+}
+
+// ── Email verification tokens ─────────────────────────────────
+Table verification_tokens {
+  id          uuid      [primary key, default: `gen_random_uuid()`]
+  user_id     uuid      [not null]
+  token_hash  varchar(255) [not null]
+  purpose     varchar(40) [not null]   // 'EMAIL_VERIFY' | 'PHONE_VERIFY' | 'PASSWORD_RESET'
+  expires_at  timestamp [not null]
+  used_at     timestamp
+  created_at  timestamp [not null, default: `now()`]
+}
+
+
+// ─────────────────────────────────────────────
+//  2. ORGANIZER PROFILE & SUBSCRIPTION
+// ─────────────────────────────────────────────
+
+Table organizer_profiles {
+  id                  uuid      [primary key, default: `gen_random_uuid()`]
+  user_id             uuid      [unique, not null]
+  org_name            varchar(200) [not null]
+  description         text
+  logo_url            text
+  website_url         text
+  contact_email       varchar(320)
+  contact_phone       varchar(20)
+  bank_account_ref    text                // encrypted ref to payout account
+  mpesa_till_number   varchar(20)
+  stripe_account_id   varchar(100)
+  commission_rate     numeric(5,2) [not null, default: 5.00]   // platform % cut
+  verified            boolean   [not null, default: false]
+  created_at          timestamp [not null, default: `now()`]
+  updated_at          timestamp [not null, default: `now()`]
+}
+
+// Subscription plans for organizers
+Table subscription_plans {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  name            varchar(80) [not null]     // 'BASIC' | 'PRO' | 'ENTERPRISE'
+  price_kes       numeric(10,2) [not null]
+  price_usd       numeric(10,2) [not null]
+  billing_cycle   varchar(20) [not null]     // 'MONTHLY' | 'ANNUAL'
+  max_events      integer                    // null = unlimited
+  max_attendees   integer
+  features        jsonb                      // feature flags
+  active          boolean   [not null, default: true]
+  created_at      timestamp [not null, default: `now()`]
+}
+
+Table organizer_subscriptions {
+  id                  uuid      [primary key, default: `gen_random_uuid()`]
+  organizer_id        uuid      [not null]
+  plan_id             uuid      [not null]
+  status              varchar(20) [not null]   // 'ACTIVE' | 'PAST_DUE' | 'CANCELLED'
+  current_period_start timestamp [not null]
+  current_period_end   timestamp [not null]
+  stripe_subscription_id varchar(100)
+  created_at          timestamp [not null, default: `now()`]
+  updated_at          timestamp [not null, default: `now()`]
+}
+
+
+// ─────────────────────────────────────────────
+//  3. EVENTS
+// ─────────────────────────────────────────────
+
+Table event_categories {
+  id          uuid      [primary key, default: `gen_random_uuid()`]
+  name        varchar(80) [unique, not null]   // 'HACKATHON' | 'MARATHON' | 'CORPORATE' | 'SPORTS'
+  slug        varchar(80) [unique, not null]
+  icon_url    text
+  created_at  timestamp [not null, default: `now()`]
+}
+
+Table events {
+  id                  uuid      [primary key, default: `gen_random_uuid()`]
+  organizer_id        uuid      [not null]
+  category_id         uuid      [not null]
+  title               varchar(255) [not null]
+  slug                varchar(255) [unique, not null]
+  description         text
+  cover_image_url     text
+  status              event_status [not null, default: 'DRAFT']  // DRAFT | PUBLISHED | CANCELLED | COMPLETED
+  event_type          varchar(20) [not null, default: 'IN_PERSON']  // IN_PERSON | VIRTUAL | HYBRID
+  start_datetime      timestamp [not null]
+  end_datetime        timestamp [not null]
+  registration_opens  timestamp
+  registration_closes timestamp
+  max_capacity        integer
+  is_featured         boolean   [not null, default: false]
+  tags                text[]
+  search_vector       tsvector  // PostgreSQL full-text search
+  created_at          timestamp [not null, default: `now()`]
+  updated_at          timestamp [not null, default: `now()`]
+  deleted_at          timestamp
+}
+
+// Physical / virtual location
+Table event_locations {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  event_id        uuid      [unique, not null]
+  venue_name      varchar(255)
+  address_line1   varchar(255)
+  address_line2   varchar(255)
+  city            varchar(100)
+  country         varchar(100) [default: 'Kenya']
+  postal_code     varchar(20)
+  latitude        numeric(10,7)    // maps pin
+  longitude       numeric(10,7)    // maps pin
+  map_url         text             // Google Maps / OSM deep link
+  virtual_url     text             // Zoom / Meet link for virtual events
+  created_at      timestamp [not null, default: `now()`]
+  updated_at      timestamp [not null, default: `now()`]
+}
+
+// Ticket tiers per event (e.g. Early Bird, VIP, General)
+Table ticket_tiers {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  event_id        uuid      [not null]
+  name            varchar(120) [not null]
+  description     text
+  price           numeric(10,2) [not null, default: 0.00]
+  currency        varchar(3) [not null, default: 'KES']
+  quantity        integer   [not null]
+  quantity_sold   integer   [not null, default: 0]
+  sale_starts_at  timestamp
+  sale_ends_at    timestamp
+  is_visible      boolean   [not null, default: true]
+  created_at      timestamp [not null, default: `now()`]
+  updated_at      timestamp [not null, default: `now()`]
+}
+
+// Images / media gallery per event
+Table event_media {
+  id          uuid      [primary key, default: `gen_random_uuid()`]
+  event_id    uuid      [not null]
+  media_type  varchar(20) [not null]   // 'IMAGE' | 'VIDEO'
+  url         text      [not null]
+  caption     text
+  sort_order  integer   [not null, default: 0]
+  created_at  timestamp [not null, default: `now()`]
+}
+
+
+// ─────────────────────────────────────────────
+//  4. BOOKINGS & TICKETS
+// ─────────────────────────────────────────────
+
+Table bookings {
+  id                  uuid      [primary key, default: `gen_random_uuid()`]
+  user_id             uuid      [not null]
+  event_id            uuid      [not null]
+  booking_reference   varchar(30) [unique, not null]   // human-readable e.g. BK-20250001
+  status              booking_status [not null, default: 'PENDING']  // PENDING | CONFIRMED | CANCELLED | REFUNDED
+  total_amount        numeric(10,2) [not null]
+  currency            varchar(3) [not null, default: 'KES']
+  notes               text
+  cancelled_at        timestamp
+  cancellation_reason text
+  created_at          timestamp [not null, default: `now()`]
+  updated_at          timestamp [not null, default: `now()`]
+}
+
+// One booking can have multiple tickets across tiers
+Table booking_items {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  booking_id      uuid      [not null]
+  ticket_tier_id  uuid      [not null]
+  quantity        integer   [not null, default: 1]
+  unit_price      numeric(10,2) [not null]
+  subtotal        numeric(10,2) [not null]
+  created_at      timestamp [not null, default: `now()`]
+}
+
+// Individual ticket (one per attendee seat)
+Table tickets {
+  id                  uuid      [primary key, default: `gen_random_uuid()`]
+  booking_item_id     uuid      [not null]
+  attendee_name       varchar(200)
+  attendee_email      varchar(320)
+  qr_code_token       varchar(255) [unique, not null]   // random signed token
+  qr_code_url         text                              // pre-generated QR image URL
+  checked_in_at       timestamp
+  checked_in_by       uuid                              // organizer user_id who scanned
+  created_at          timestamp [not null, default: `now()`]
+}
+
+
+// ─────────────────────────────────────────────
+//  5. PAYMENTS & LEDGER
+// ─────────────────────────────────────────────
+
+Table payments {
+  id                    uuid      [primary key, default: `gen_random_uuid()`]
+  booking_id            uuid      [not null]
+  user_id               uuid      [not null]
+  gateway               varchar(20) [not null]    // 'STRIPE' | 'MPESA'
+  gateway_reference     varchar(200) [unique]     // Stripe PaymentIntent ID / Mpesa receipt
+  amount                numeric(10,2) [not null]
+  currency              varchar(3) [not null, default: 'KES']
+  status                payment_status [not null, default: 'PENDING']  // PENDING | SUCCESS | FAILED | REFUNDED
+  payment_method_type   varchar(40)               // 'card' | 'mobile_money'
+  gateway_response      jsonb                     // raw gateway payload
+  paid_at               timestamp
+  refunded_at           timestamp
+  refund_amount         numeric(10,2)
+  created_at            timestamp [not null, default: `now()`]
+  updated_at            timestamp [not null, default: `now()`]
+}
+
+// Spring Batch / Ledger — double-entry style
+Table ledger_entries {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  payment_id      uuid
+  organizer_id    uuid      [not null]
+  entry_type      varchar(30) [not null]   // 'REVENUE' | 'COMMISSION' | 'PAYOUT' | 'REFUND'
+  amount          numeric(10,2) [not null]
+  currency        varchar(3) [not null, default: 'KES']
+  description     text
+  reference       varchar(200)
+  created_at      timestamp [not null, default: `now()`]
+}
+
+// Receipts generated post-payment
+Table receipts {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  payment_id      uuid      [unique, not null]
+  booking_id      uuid      [not null]
+  receipt_number  varchar(40) [unique, not null]
+  issued_at       timestamp [not null, default: `now()`]
+  pdf_url         text
+  email_sent_at   timestamp
+}
+
+// Payment disputes (admin managed)
+Table payment_disputes {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  payment_id      uuid      [not null]
+  raised_by       uuid      [not null]   // user_id
+  assigned_admin  uuid                   // admin user_id
+  reason          text      [not null]
+  status          varchar(20) [not null, default: 'OPEN']   // OPEN | INVESTIGATING | RESOLVED | REJECTED
+  resolution      text
+  resolved_at     timestamp
+  created_at      timestamp [not null, default: `now()`]
+  updated_at      timestamp [not null, default: `now()`]
+}
+
+
+// ─────────────────────────────────────────────
+//  6. CHAT & MESSAGING
+// ─────────────────────────────────────────────
+
+// Chat rooms scoped to an event, or a direct-message thread
+Table chat_rooms {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  event_id        uuid                   // null = DM room
+  room_type       varchar(20) [not null] // 'EVENT_GROUP' | 'DIRECT'
+  name            varchar(200)
+  created_by      uuid      [not null]
+  archived_at     timestamp
+  created_at      timestamp [not null, default: `now()`]
+}
+
+Table chat_room_members {
+  id          uuid      [primary key, default: `gen_random_uuid()`]
+  room_id     uuid      [not null]
+  user_id     uuid      [not null]
+  role        varchar(20) [not null, default: 'MEMBER']  // 'ADMIN' | 'MEMBER'
+  joined_at   timestamp [not null, default: `now()`]
+  left_at     timestamp
+
+  indexes {
+    (room_id, user_id) [unique]
+  }
+}
+
+Table chat_messages {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  room_id         uuid      [not null]
+  sender_id       uuid      [not null]
+  message_type    varchar(20) [not null, default: 'TEXT']  // 'TEXT' | 'EVENT_LINK' | 'IMAGE' | 'FILE'
+  content         text
+  event_link_id   uuid                   // FK to events if message_type = EVENT_LINK
+  attachment_url  text
+  is_deleted      boolean   [not null, default: false]
+  created_at      timestamp [not null, default: `now()`]
+  updated_at      timestamp [not null, default: `now()`]
+}
+
+Table message_read_receipts {
+  id          uuid      [primary key, default: `gen_random_uuid()`]
+  message_id  uuid      [not null]
+  user_id     uuid      [not null]
+  read_at     timestamp [not null, default: `now()`]
+
+  indexes {
+    (message_id, user_id) [unique]
+  }
+}
+
+
+// ─────────────────────────────────────────────
+//  7. NOTIFICATIONS
+// ─────────────────────────────────────────────
+
+Table notifications {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  user_id         uuid      [not null]
+  type            varchar(50) [not null]   // 'BOOKING_CONFIRMED' | 'EVENT_REMINDER' | 'PAYMENT_RECEIVED' | etc.
+  title           varchar(255) [not null]
+  body            text
+  data            jsonb                    // extra payload (event_id, booking_id …)
+  channel         varchar(20) [not null]   // 'EMAIL' | 'PUSH' | 'SMS' | 'IN_APP'
+  read_at         timestamp
+  sent_at         timestamp
+  created_at      timestamp [not null, default: `now()`]
+}
+
+// User-level notification preferences
+Table notification_preferences {
+  id                  uuid      [primary key, default: `gen_random_uuid()`]
+  user_id             uuid      [unique, not null]
+  email_enabled       boolean   [not null, default: true]
+  push_enabled        boolean   [not null, default: true]
+  sms_enabled         boolean   [not null, default: false]
+  event_reminders     boolean   [not null, default: true]
+  booking_updates     boolean   [not null, default: true]
+  chat_messages       boolean   [not null, default: true]
+  marketing           boolean   [not null, default: false]
+  updated_at          timestamp [not null, default: `now()`]
+}
+
+
+// ─────────────────────────────────────────────
+//  8. REVIEWS & RATINGS
+// ─────────────────────────────────────────────
+
+Table event_reviews {
+  id          uuid      [primary key, default: `gen_random_uuid()`]
+  event_id    uuid      [not null]
+  user_id     uuid      [not null]
+  booking_id  uuid      [not null]    // only booked users can review
+  rating      smallint  [not null]    // 1–5
+  headline    varchar(200)
+  body        text
+  is_visible  boolean   [not null, default: true]
+  created_at  timestamp [not null, default: `now()`]
+  updated_at  timestamp [not null, default: `now()`]
+
+  indexes {
+    (event_id, user_id) [unique]   // one review per user per event
+  }
+}
+
+
+// ─────────────────────────────────────────────
+//  9. AI PREFERENCES & SEARCH HISTORY
+// ─────────────────────────────────────────────
+
+Table user_event_preferences {
+  id                    uuid      [primary key, default: `gen_random_uuid()`]
+  user_id               uuid      [unique, not null]
+  preferred_categories  uuid[]    // FK array → event_categories
+  preferred_tags        text[]
+  location_lat          numeric(10,7)
+  location_lng          numeric(10,7)
+  max_distance_km       integer   [default: 50]
+  ai_preference_vector  vector(1536)   // pgvector embedding for AI recommendations
+  updated_at            timestamp [not null, default: `now()`]
+}
+
+Table search_history {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  user_id         uuid      [not null]
+  query           varchar(500) [not null]
+  result_count    integer
+  category_id     uuid
+  created_at      timestamp [not null, default: `now()`]
+}
+
+Table ai_event_recommendations {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  user_id         uuid      [not null]
+  event_id        uuid      [not null]
+  score           numeric(5,4) [not null]    // 0.0000–1.0000 relevance
+  reason          text                       // human-readable AI rationale
+  shown_at        timestamp
+  clicked_at      timestamp
+  created_at      timestamp [not null, default: `now()`]
+}
+
+
+// ─────────────────────────────────────────────
+//  10. EVENT SHARING
+// ─────────────────────────────────────────────
+
+Table event_shares {
+  id              uuid      [primary key, default: `gen_random_uuid()`]
+  event_id        uuid      [not null]
+  shared_by       uuid      [not null]
+  share_channel   varchar(30) [not null]   // 'WHATSAPP' | 'EMAIL' | 'COPY_LINK' | 'IN_APP'
+  share_token     varchar(60) [unique]     // unique trackable short-link token
+  clicked_count   integer   [not null, default: 0]
+  created_at      timestamp [not null, default: `now()`]
+}
+
+
+// ─────────────────────────────────────────────
+//  11. FOLLOWS (user social graph)
+// ─────────────────────────────────────────────
+
+Table follows {
+  following_user_id uuid    [not null]
+  followed_user_id  uuid    [not null]
+  created_at        timestamp [not null, default: `now()`]
+
+  indexes {
+    (following_user_id, followed_user_id) [pk]
+  }
+}
+
+
+// ─────────────────────────────────────────────
+//  12. AUDIT LOG
+// ─────────────────────────────────────────────
+
+Table audit_logs {
+  id            uuid      [primary key, default: `gen_random_uuid()`]
+  actor_id      uuid                   // user performing action (null = system)
+  action        varchar(100) [not null]  // 'USER_SUSPENDED' | 'EVENT_PUBLISHED' | etc.
+  entity_type   varchar(60)
+  entity_id     uuid
+  old_value     jsonb
+  new_value     jsonb
+  ip_address    inet
+  created_at    timestamp [not null, default: `now()`]
+}
+
+
+// ═══════════════════════════════════════════════
+//  ENUM DEFINITIONS (documented as comments;
+//  define as PostgreSQL enums in migration)
+// ═══════════════════════════════════════════════
+// user_role:    ADMIN | ORGANIZER | CUSTOMER
+// user_status:  ACTIVE | SUSPENDED | DELETED
+// event_status: DRAFT | PUBLISHED | CANCELLED | COMPLETED
+// booking_status: PENDING | CONFIRMED | CANCELLED | REFUNDED
+// payment_status: PENDING | SUCCESS | FAILED | REFUNDED
+
+
+// ═══════════════════════════════════════════════
+//  RELATIONSHIPS
+// ═══════════════════════════════════════════════
+
+// ── Identity
+Ref user_profile_user:        user_profiles.user_id > users.id
+Ref user_totp_user:           user_totp_secrets.user_id > users.id
+Ref user_passkey_user:        user_passkeys.user_id > users.id
+Ref user_recovery_user:       user_recovery_codes.user_id > users.id
+Ref user_session_user:        user_sessions.user_id > users.id
+Ref verification_token_user:  verification_tokens.user_id > users.id
+
+// ── Organizer
+Ref organizer_profile_user:   organizer_profiles.user_id > users.id
+Ref org_subscription_organizer: organizer_subscriptions.organizer_id > organizer_profiles.id
+Ref org_subscription_plan:    organizer_subscriptions.plan_id > subscription_plans.id
+
+// ── Events
+Ref event_organizer:          events.organizer_id > organizer_profiles.id
+Ref event_category:           events.category_id > event_categories.id
+Ref event_location_event:     event_locations.event_id > events.id
+Ref ticket_tier_event:        ticket_tiers.event_id > events.id
+Ref event_media_event:        event_media.event_id > events.id
+
+// ── Bookings & Tickets
+Ref booking_user:             bookings.user_id > users.id
+Ref booking_event:            bookings.event_id > events.id
+Ref booking_item_booking:     booking_items.booking_id > bookings.id
+Ref booking_item_tier:        booking_items.ticket_tier_id > ticket_tiers.id
+Ref ticket_booking_item:      tickets.booking_item_id > booking_items.id
+Ref ticket_checked_by:        tickets.checked_in_by > users.id
+
+// ── Payments
+Ref payment_booking:          payments.booking_id > bookings.id
+Ref payment_user:             payments.user_id > users.id
+Ref ledger_payment:           ledger_entries.payment_id > payments.id
+Ref ledger_organizer:         ledger_entries.organizer_id > organizer_profiles.id
+Ref receipt_payment:          receipts.payment_id > payments.id
+Ref receipt_booking:          receipts.booking_id > bookings.id
+Ref dispute_payment:          payment_disputes.payment_id > payments.id
+Ref dispute_raised_by:        payment_disputes.raised_by > users.id
+Ref dispute_admin:            payment_disputes.assigned_admin > users.id
+
+// ── Chat
+Ref chat_room_event:          chat_rooms.event_id > events.id
+Ref chat_room_created_by:     chat_rooms.created_by > users.id
+Ref chat_member_room:         chat_room_members.room_id > chat_rooms.id
+Ref chat_member_user:         chat_room_members.user_id > users.id
+Ref chat_message_room:        chat_messages.room_id > chat_rooms.id
+Ref chat_message_sender:      chat_messages.sender_id > users.id
+Ref chat_message_event_link:  chat_messages.event_link_id > events.id
+Ref read_receipt_message:     message_read_receipts.message_id > chat_messages.id
+Ref read_receipt_user:        message_read_receipts.user_id > users.id
+
+// ── Notifications
+Ref notification_user:        notifications.user_id > users.id
+Ref notif_pref_user:          notification_preferences.user_id > users.id
+
+// ── Reviews
+Ref review_event:             event_reviews.event_id > events.id
+Ref review_user:              event_reviews.user_id > users.id
+Ref review_booking:           event_reviews.booking_id > bookings.id
+
+// ── AI & Search
+Ref pref_user:                user_event_preferences.user_id > users.id
+Ref search_user:              search_history.user_id > users.id
+Ref search_category:          search_history.category_id > event_categories.id
+Ref ai_reco_user:             ai_event_recommendations.user_id > users.id
+Ref ai_reco_event:            ai_event_recommendations.event_id > events.id
+
+// ── Sharing & Follows
+Ref share_event:              event_shares.event_id > events.id
+Ref share_user:               event_shares.shared_by > users.id
+Ref follows_follower:         follows.following_user_id > users.id
+Ref follows_followed:         follows.followed_user_id > users.id
+
+// ── Audit
+Ref audit_actor:              audit_logs.actor_id > users.id
+
+
+// ═══════════════════════════════════════════════
+//  SAMPLE SEED RECORDS (Canvas Records block)
+// ═══════════════════════════════════════════════
+
+Records users(id, email, role, status) {
+  'uuid-admin-1',  'admin@eventify.ke',     'ADMIN',     'ACTIVE'
+  'uuid-org-1',    'organizer@techke.com',  'ORGANIZER', 'ACTIVE'
+  'uuid-cust-1',   'alice@gmail.com',       'CUSTOMER',  'ACTIVE'
+  'uuid-cust-2',   'bob@gmail.com',         'CUSTOMER',  'ACTIVE'
+}
+
+Records event_categories(id, name, slug) {
+  'uuid-cat-1', 'Hackathon',      'hackathon'
+  'uuid-cat-2', 'Marathon',       'marathon'
+  'uuid-cat-3', 'Corporate',      'corporate'
+  'uuid-cat-4', 'Sports',         'sports'
+}
+
+Records events(id, organizer_id, category_id, title, slug, status) {
+  'uuid-evt-1', 'uuid-org-1', 'uuid-cat-1', 'Nairobi Hackathon 2025', 'nairobi-hackathon-2025', 'PUBLISHED'
+  'uuid-evt-2', 'uuid-org-1', 'uuid-cat-2', 'Nairobi Marathon 2025',  'nairobi-marathon-2025',  'PUBLISHED'
+}
+
+Records bookings(id, user_id, event_id, booking_reference, status, total_amount) {
+  'uuid-bk-1', 'uuid-cust-1', 'uuid-evt-1', 'BK-20250001', 'CONFIRMED', 2500.00
+  'uuid-bk-2', 'uuid-cust-2', 'uuid-evt-2', 'BK-20250002', 'CONFIRMED', 1500.00
+}
+
+Records follows(following_user_id, followed_user_id, created_at) {
+  'uuid-cust-1', 'uuid-org-1',  '2025-01-15'
+  'uuid-cust-2', 'uuid-cust-1', '2025-02-20'
+}

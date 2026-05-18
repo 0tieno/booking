@@ -60,6 +60,12 @@ public class User extends AbstractAuditableEntity {
     @Builder.Default
     private UserRole role = UserRole.USER;
 
+    @NotNull
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 16)
+    @Builder.Default
+    private UserStatus status = UserStatus.ACTIVE;
+
     @NotBlank @Size(max = 255)
     @Column(name = "full_name", nullable = false, length = 255)
     private String fullName;
@@ -94,5 +100,10 @@ public class User extends AbstractAuditableEntity {
     public void changeEmail(String newEmail) { this.email       = Objects.requireNonNull(newEmail); }
     public void changePhone(String newPhone) { this.phoneNumber = Objects.requireNonNull(newPhone); }
     public void promoteTo(UserRole newRole)  { this.role        = Objects.requireNonNull(newRole); }
+    public void suspend()                    { this.status      = UserStatus.SUSPENDED; }
+    public void activate()                   { this.status      = UserStatus.ACTIVE; }
+
+    /** Explicit fallback getter for {@code status} in case Lombok skips it on Java 25. */
+    public UserStatus getStatus() { return this.status; }
 }
 

@@ -45,6 +45,15 @@ logging:
 # Defaults are dev-friendly. To match the README's 1M/5M targets:
 #   APP_SEEDER_USERS=1000000  APP_SEEDER_BOOKINGS=5000000  ./mvnw spring-boot:run
 app:
+  jwt:
+    secret: ${JWT_SECRET:ThisIsAVeryLongDevelopmentSecretKeyThatMustBeAtLeast256BitsLong!!!}
+    expiration: ${JWT_EXPIRATION:86400}   # seconds (default 1 day)
+
+  webauthn:
+    rp-id: ${WEBAUTHN_RP_ID:localhost}
+    rp-name: ${WEBAUTHN_RP_NAME:BookingOS}
+    origins: ${WEBAUTHN_ORIGINS:http://localhost:8080}
+
   seeder:
     enabled: ${APP_SEEDER_ENABLED:true}   # auto-run on boot if tables empty
     users:            ${APP_SEEDER_USERS:10000}
